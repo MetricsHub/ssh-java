@@ -621,8 +621,8 @@ public class SshClient implements AutoCloseable {
 	}
 
 	/**
-	 * List the subdirectories of the specified directory through SFTP. Symbolic links to directories are
-	 * followed and listed; dangling links are skipped. The mask is checked before a link is followed.
+	 * List the subdirectories of the specified directory through SFTP, with lstat semantics: symbolic links to
+	 * directories are not listed, so that a walk never descends into a link.
 	 *
 	 * @param remoteDirectoryPath The path to the directory to list on the remote host
 	 * @param regExpMask A regular expression that the names of the listed subdirectories must contain
@@ -640,14 +640,11 @@ public class SshClient implements AutoCloseable {
 		final List<String> subdirectories = new ArrayList<>();
 		for (SFTPv3DirectoryEntry entry : sftpClient.ls(remoteDirectoryPath)) {
 			final String name = entry.filename;
-			if (name.equals(".") || name.equals("..") || !maskPattern.matcher(name).find()) {
-				continue;
-			}
-
-			final String path = directoryPath + "/" + name;
-			final SFTPv3FileAttributes attributes = followSymlink(sftpClient, path, entry);
-			if (attributes != null && attributes.isDirectory()) {
-				subdirectories.add(path);
+			// READDIR reports lstat attributes: a symbolic link to a directory is not a directory here
+			if (
+				!name.equals(".") && !name.equals("..") && entry.attributes.isDirectory() && maskPattern.matcher(name).find()
+			) {
+				subdirectories.add(directoryPath + "/" + name);
 			}
 		}
 		return subdirectories;
@@ -694,7 +691,7 @@ public class SshClient implements AutoCloseable {
 	 * @return The bytes read (fewer than length at the end of the file, none when offset is beyond the size)
 	 * and the size of the file when it was opened
 	 * @throws java.nio.file.NoSuchFileException When the file does not exist
-	 * @throws IOException When something bad happens while reading the file
+	 * @throws IOException When something bad happens while reading the file, or when the path is a directory
 	 * @throws IllegalArgumentException When offset or length is negative
 	 * @throws IllegalStateException When not connected and authenticated yet
 	 */
@@ -711,7 +708,7 @@ public class SshClient implements AutoCloseable {
 	 * @param offset Offset to read from
 	 * @param length Maximum number of bytes to read
 	 * @return The bytes read and the size of the file when it was opened
-	 * @throws IOException When the file cannot be read, or when more than 2 GiB would be read
+	 * @throws IOException When the file cannot be read or is a directory, or when more than 2 GiB would be read
 	 */
 	private ReadResult read(final String remoteFilePath, final long offset, final long length) throws IOException {
 		if (offset < 0 || length < 0) {
@@ -731,7 +728,12 @@ public class SshClient implements AutoCloseable {
 		}
 
 		try {
-			final Long size = sftpClient.fstat(handle).size;
+			final SFTPv3FileAttributes attributes = sftpClient.fstat(handle);
+			// Some servers open a directory and read its raw entries
+			if (attributes.isDirectory()) {
+				throw new IOException(remoteFilePath + " is a directory");
+			}
+			final Long size = attributes.size;
 			if (size == null) {
 				throw new IOException("Couldn't get the size of " + remoteFilePath);
 			}

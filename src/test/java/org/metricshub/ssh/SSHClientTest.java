@@ -749,6 +749,8 @@ class SSHClientTest {
 						.doThrow(new IOException("Connection lost"))
 						.when(mock)
 						.read(Mockito.eq(broken), Mockito.anyLong(), Mockito.any(), Mockito.anyInt(), Mockito.anyInt());
+					final SFTPv3FileHandle directory = stubFile(mock, "/var/log", content, content.length);
+					Mockito.when(mock.fstat(directory)).thenReturn(attributes(DIRECTORY, content.length, 0));
 				}
 			);
 			final SshClient sshClient = authenticatedClient()
@@ -803,7 +805,14 @@ class SSHClientTest {
 
 			// The handle is closed after every read, failed ones included
 			Assertions.assertThrows(IOException.class, () -> sshClient.readBytes("/broken", 0, 10));
-			Mockito.verify(sftpClient, Mockito.times(8)).closeFile(Mockito.any());
+
+			// A directory is not read, even when the server opens it
+			final IOException directory = Assertions.assertThrows(
+				IOException.class,
+				() -> sshClient.readBytes("/var/log", 0, 10)
+			);
+			Assertions.assertEquals("/var/log is a directory", directory.getMessage());
+			Mockito.verify(sftpClient, Mockito.times(9)).closeFile(Mockito.any());
 
 			// One SFTP client for all of them
 			Assertions.assertEquals(1, mockedConstruction.constructed().size());
@@ -1068,9 +1077,8 @@ class SSHClientTest {
 			entry(".", DIRECTORY),
 			entry("..", DIRECTORY),
 			entry("node1", DIRECTORY),
-			entry("Node2", SYMBOLIC_LINK),
+			entry("Node2", DIRECTORY),
 			entry("node3", SYMBOLIC_LINK),
-			entry("node4", SYMBOLIC_LINK),
 			entry("node5", REGULAR_FILE),
 			entry("other", DIRECTORY),
 			entry("otherlink", SYMBOLIC_LINK)
@@ -1082,24 +1090,18 @@ class SSHClientTest {
 				(mock, context) -> {
 					Mockito.when(mock.ls("/opt")).thenReturn(opt);
 					Mockito.when(mock.ls("/")).thenReturn(opt);
-					Mockito.when(mock.stat(Mockito.endsWith("Node2"))).thenReturn(attributes(DIRECTORY, 0, 0));
-					Mockito.when(mock.stat(Mockito.endsWith("node3"))).thenThrow(noSuchFile);
-					Mockito.when(mock.stat(Mockito.endsWith("node4"))).thenReturn(attributes(REGULAR_FILE, 0, 0));
-					Mockito.when(mock.stat(Mockito.endsWith("otherlink"))).thenReturn(attributes(DIRECTORY, 0, 0));
+					Mockito.when(mock.stat(Mockito.anyString())).thenReturn(attributes(DIRECTORY, 0, 0));
 				}
 			)
 		) {
 			final SshClient sshClient = authenticatedClient();
 
-			// Case-insensitive mask; a link to a directory is listed, a dangling link or a link to a file is not
+			// Case-insensitive mask; a symbolic link to a directory is not listed, nor followed
 			Assertions.assertEquals(Arrays.asList("/opt/node1", "/opt/Node2"), sshClient.listSubdirectories("/opt", "^node"));
-			Mockito.verify(mockedConstruction.constructed().get(0), Mockito.never()).stat("/opt/otherlink");
 
 			// No mask, root directory
-			Assertions.assertEquals(
-				Arrays.asList("/node1", "/Node2", "/other", "/otherlink"),
-				sshClient.listSubdirectories("/", "")
-			);
+			Assertions.assertEquals(Arrays.asList("/node1", "/Node2", "/other"), sshClient.listSubdirectories("/", ""));
+			Mockito.verify(mockedConstruction.constructed().get(0), Mockito.never()).stat(Mockito.anyString());
 
 			// Both listings went through the same SFTP client
 			Assertions.assertEquals(1, mockedConstruction.constructed().size());
