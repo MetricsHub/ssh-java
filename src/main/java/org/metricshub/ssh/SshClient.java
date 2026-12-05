@@ -543,7 +543,13 @@ public class SshClient implements AutoCloseable {
 			// READDIR reports lstat attributes: a directory here is never a symbolic link to one, which could loop
 			if (entry.attributes.isDirectory()) {
 				if (maxDepth > 1) {
-					listSubDirectory(sftpClient, filePath, fileMaskPattern, maxDepth - 1, entries);
+					// A subdirectory that cannot be listed (permission denied, removed meanwhile) has no file: the files
+					// of the other directories are kept. Only the failure of the specified directory itself propagates
+					try {
+						listSubDirectory(sftpClient, filePath, fileMaskPattern, maxDepth - 1, entries);
+					} catch (SFTPException e) {
+						// Skipped
+					}
 				}
 				continue;
 			}
@@ -591,7 +597,8 @@ public class SshClient implements AutoCloseable {
 	 * List the regular files of the specified directory through SFTP. Symbolic links to regular files are
 	 * followed: the entry carries the attributes of the target. Dangling links are skipped. Subdirectories are
 	 * found with lstat semantics, so symbolic links to directories are never descended into. Files whose size or
-	 * modification time the server does not report are skipped.
+	 * modification time the server does not report are skipped. A subdirectory that cannot be
+	 * listed is skipped: only the failure of the specified directory propagates.
 	 *
 	 * @param remoteDirectoryPath The path to the directory to list on the remote host
 	 * @param regExpFileMask A regular expression that the names of the listed files must contain

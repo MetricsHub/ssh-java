@@ -982,6 +982,7 @@ class SSHClientTest {
 								entry("..", DIRECTORY),
 								entry("top.txt", REGULAR_FILE, 1, 10),
 								entry("sub", DIRECTORY),
+								entry("private", DIRECTORY),
 								entry("sublink", SYMBOLIC_LINK)
 							)
 						);
@@ -989,6 +990,8 @@ class SSHClientTest {
 						.when(mock.ls("/sub"))
 						.thenReturn(Arrays.asList(entry("nested.log", REGULAR_FILE, 2, 20), entry("deeper", DIRECTORY)));
 					Mockito.when(mock.ls("/sub/deeper")).thenReturn(Arrays.asList(entry("deep.log", REGULAR_FILE, 3, 30)));
+					// An unreadable subdirectory has no file, the others keep theirs
+					Mockito.when(mock.ls("/private")).thenThrow(sftpException(3));
 					Mockito.when(mock.stat("/sublink")).thenReturn(attributes(DIRECTORY, 0, 0));
 				}
 			)
