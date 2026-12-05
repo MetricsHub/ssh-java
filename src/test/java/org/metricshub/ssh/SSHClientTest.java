@@ -779,6 +779,10 @@ class SSHClientTest {
 			Assertions.assertEquals(0, sshClient.readBytes("/var/log/app.log", 200_000, 10).bytes.length);
 			Assertions.assertEquals(0, sshClient.readBytes("/var/log/app.log", 0, 0).bytes.length);
 
+			// A negative offset or length is a caller bug, not an empty read
+			Assertions.assertThrows(IllegalArgumentException.class, () -> sshClient.readBytes("/var/log/app.log", -5, 10));
+			Assertions.assertThrows(IllegalArgumentException.class, () -> sshClient.readBytes("/var/log/app.log", 0, -1));
+
 			// A file that shrank since it was opened: what is left, and the size at open
 			result = sshClient.readBytes("/var/log/shrunk.log", 0, 1000);
 			Assertions.assertArrayEquals(content(150), result.bytes);
@@ -820,6 +824,7 @@ class SSHClientTest {
 				(mock, context) -> {
 					stubFile(mock, "/latin1.txt", latin1, latin1.length);
 					stubFile(mock, "/huge.log", content(100), 3L << 30);
+					stubFile(mock, "/2gib.log", content(100), Integer.MAX_VALUE);
 					Mockito.when(mock.openFileRO("/missing")).thenThrow(noSuchFile());
 				}
 			);
@@ -834,11 +839,13 @@ class SSHClientTest {
 			// More than 2 GiB to read is an error, not an empty string; a bounded read of a huge file works
 			Assertions.assertThrows(IOException.class, () -> sshClient.readFile("/huge.log", null, null));
 			Assertions.assertEquals(10, sshClient.readFile("/huge.log", 0L, 10).length());
+			// Just below 2 GiB, beyond the largest array the JVM allocates: an IOException, not an OutOfMemoryError
+			Assertions.assertThrows(IOException.class, () -> sshClient.readFile("/2gib.log", null, null));
 
 			Assertions.assertThrows(NoSuchFileException.class, () -> sshClient.readFile("/missing", null, null));
 
 			final SFTPv3Client sftpClient = mockedConstruction.constructed().get(0);
-			Mockito.verify(sftpClient, Mockito.times(6)).closeFile(Mockito.any());
+			Mockito.verify(sftpClient, Mockito.times(7)).closeFile(Mockito.any());
 			Assertions.assertEquals(1, mockedConstruction.constructed().size());
 		}
 
@@ -1022,6 +1029,27 @@ class SSHClientTest {
 			Mockito.verify(sftpClient, Mockito.never()).close();
 			sshClient.close();
 			Mockito.verify(sftpClient).close();
+		}
+
+		// The server leaves out attributes: no size or no mtime skips the entry, no atime is 0
+		final SFTPv3DirectoryEntry noSize = entry("nosize.log", REGULAR_FILE, 1, 10);
+		noSize.attributes.size = null;
+		final SFTPv3DirectoryEntry noTimes = entry("notimes.log", REGULAR_FILE, 2, 20);
+		noTimes.attributes.mtime = null;
+		noTimes.attributes.atime = null;
+		final SFTPv3DirectoryEntry noAtime = entry("noatime.log", REGULAR_FILE, 3, 30);
+		noAtime.attributes.atime = null;
+		try (
+			final MockedConstruction<SFTPv3Client> mockedConstruction = Mockito.mockConstruction(
+				SFTPv3Client.class,
+				(mock, context) -> Mockito.when(mock.ls("/partial")).thenReturn(Arrays.asList(noSize, noTimes, noAtime))
+			)
+		) {
+			final List<SshClient.FileEntry> entries = authenticatedClient().listFiles("/partial", null, 1);
+			Assertions.assertEquals(Arrays.asList("/partial/noatime.log"), paths(entries));
+			Assertions.assertEquals(3, entries.get(0).size);
+			Assertions.assertEquals(30, entries.get(0).mtime);
+			Assertions.assertEquals(0, entries.get(0).atime);
 		}
 
 		// Not authenticated

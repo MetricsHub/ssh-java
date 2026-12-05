@@ -79,6 +79,11 @@ public class SshClient implements AutoCloseable {
 	 */
 	private static final int LEGACY_MAX_DEPTH = 15;
 
+	/**
+	 * Largest byte array the JVM reliably allocates (HotSpot rejects the last few values below Integer.MAX_VALUE)
+	 */
+	private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
+
 	private String hostname;
 	private Connection sshConnection = null;
 
@@ -548,9 +553,17 @@ public class SshClient implements AutoCloseable {
 			}
 
 			final SFTPv3FileAttributes attributes = followSymlink(sftpClient, filePath, entry);
-			if (attributes != null && attributes.isRegularFile()) {
+			// The server may leave out the size or the times: an entry without size or mtime is skipped, a missing
+			// atime is 0 like in FileEntry(String, long, long)
+			if (attributes != null && attributes.isRegularFile() && attributes.size != null && attributes.mtime != null) {
 				entries.add(
-					new FileEntry(filePath, attributes.size, attributes.mtime, attributes.atime, attributes.permissions)
+					new FileEntry(
+						filePath,
+						attributes.size,
+						attributes.mtime,
+						attributes.atime != null ? attributes.atime : 0,
+						attributes.permissions
+					)
 				);
 			}
 		}
@@ -577,7 +590,8 @@ public class SshClient implements AutoCloseable {
 	/**
 	 * List the regular files of the specified directory through SFTP. Symbolic links to regular files are
 	 * followed: the entry carries the attributes of the target. Dangling links are skipped. Subdirectories are
-	 * found with lstat semantics, so symbolic links to directories are never descended into.
+	 * found with lstat semantics, so symbolic links to directories are never descended into. Files whose size or
+	 * modification time the server does not report are skipped.
 	 *
 	 * @param remoteDirectoryPath The path to the directory to list on the remote host
 	 * @param regExpFileMask A regular expression that the names of the listed files must contain
@@ -649,6 +663,8 @@ public class SshClient implements AutoCloseable {
 	 *             when something gets wrong while reading the file (we get
 	 *             disconnected, for example, or we couldn't read the file), or when
 	 *             more than 2 GiB would be read
+	 * @throws IllegalArgumentException
+	 *             when readOffset or readSize is negative
 	 * @throws IllegalStateException
 	 *             when the session hasn't been properly authenticated first
 	 */
@@ -672,6 +688,7 @@ public class SshClient implements AutoCloseable {
 	 * and the size of the file when it was opened
 	 * @throws java.nio.file.NoSuchFileException When the file does not exist
 	 * @throws IOException When something bad happens while reading the file
+	 * @throws IllegalArgumentException When offset or length is negative
 	 * @throws IllegalStateException When not connected and authenticated yet
 	 */
 	public synchronized ReadResult readBytes(final String remoteFilePath, final long offset, final int length)
@@ -690,6 +707,9 @@ public class SshClient implements AutoCloseable {
 	 * @throws IOException When the file cannot be read, or when more than 2 GiB would be read
 	 */
 	private ReadResult read(final String remoteFilePath, final long offset, final long length) throws IOException {
+		if (offset < 0 || length < 0) {
+			throw new IllegalArgumentException("Negative offset or length: " + offset + ", " + length);
+		}
 		final SFTPv3Client sftpClient = sftp();
 		final SFTPv3FileHandle handle;
 		try {
@@ -710,7 +730,7 @@ public class SshClient implements AutoCloseable {
 			}
 
 			final long toRead = Math.max(0, Math.min(length, size - offset));
-			if (toRead > Integer.MAX_VALUE) {
+			if (toRead > MAX_ARRAY_SIZE) {
 				throw new IOException("Cannot read " + toRead + " bytes of " + remoteFilePath + " at once");
 			}
 
