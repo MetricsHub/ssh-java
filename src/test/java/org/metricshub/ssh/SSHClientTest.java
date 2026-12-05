@@ -6,14 +6,18 @@ import com.trilead.ssh2.SFTPException;
 import com.trilead.ssh2.SFTPv3Client;
 import com.trilead.ssh2.SFTPv3DirectoryEntry;
 import com.trilead.ssh2.SFTPv3FileAttributes;
+import com.trilead.ssh2.SFTPv3FileHandle;
 import com.trilead.ssh2.Session;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Assertions;
@@ -639,6 +643,7 @@ class SSHClientTest {
 		attributes.permissions = permissions;
 		attributes.size = size;
 		attributes.mtime = mtime;
+		attributes.atime = mtime + 1;
 		return attributes;
 	}
 
@@ -659,18 +664,242 @@ class SSHClientTest {
 	}
 
 	private static SshClient authenticatedClient() {
+		return authenticatedClient(StandardCharsets.UTF_8);
+	}
+
+	private static SshClient authenticatedClient(final Charset charset) {
 		final Connection sshConnection = Mockito.mock(Connection.class);
 		Mockito.doReturn(true).when(sshConnection).isAuthenticationComplete();
-		final SshClient sshClient = Mockito.spy(new SshClient(HOSTNAME));
+		final SshClient sshClient = Mockito.spy(new SshClient(HOSTNAME, charset));
 		Mockito.doReturn(sshConnection).when(sshClient).getSshConnection();
 		return sshClient;
 	}
 
-	private static SFTPException noSuchFile() throws Exception {
-		// The constructor is package-private: the server reports SSH_FX_NO_SUCH_FILE (2)
+	private static SFTPException sftpException(final int code) throws Exception {
+		// The constructor is package-private
 		final Constructor<SFTPException> constructor = SFTPException.class.getDeclaredConstructor(String.class, int.class);
 		constructor.setAccessible(true);
-		return constructor.newInstance("No such file", 2);
+		return constructor.newInstance("SFTP error", code);
+	}
+
+	private static SFTPException noSuchFile() throws Exception {
+		// The server reports SSH_FX_NO_SUCH_FILE (2)
+		return sftpException(2);
+	}
+
+	/**
+	 * Stubs a remote file: openFileRO returns a handle whose fstat reports the specified size, and read serves the
+	 * content (which may be shorter than the size, like a file that shrank since it was opened).
+	 */
+	private static SFTPv3FileHandle stubFile(
+		final SFTPv3Client mock,
+		final String path,
+		final byte[] content,
+		final long size
+	) throws IOException {
+		final SFTPv3FileHandle handle = Mockito.mock(SFTPv3FileHandle.class);
+		Mockito.when(mock.openFileRO(path)).thenReturn(handle);
+		final SFTPv3FileAttributes attributes = new SFTPv3FileAttributes();
+		attributes.size = size;
+		Mockito.when(mock.fstat(handle)).thenReturn(attributes);
+		Mockito
+			.when(
+				mock.read(Mockito.eq(handle), Mockito.anyLong(), Mockito.any(byte[].class), Mockito.anyInt(), Mockito.anyInt())
+			)
+			.thenAnswer(invocation -> {
+				final long offset = invocation.getArgument(1);
+				final byte[] destination = invocation.getArgument(2);
+				final int destinationOffset = invocation.getArgument(3);
+				final int length = invocation.getArgument(4);
+				// Like sshlib
+				if (length > 32768 || length <= 0) {
+					throw new IllegalArgumentException("invalid len argument");
+				}
+				if (offset >= content.length) {
+					return -1;
+				}
+				final int count = (int) Math.min(length, content.length - offset);
+				System.arraycopy(content, (int) offset, destination, destinationOffset, count);
+				return count;
+			});
+		return handle;
+	}
+
+	private static byte[] content(final int size) {
+		final byte[] content = new byte[size];
+		for (int i = 0; i < size; i++) {
+			content[i] = (byte) (i % 251);
+		}
+		return content;
+	}
+
+	@Test
+	void testReadBytes() throws Exception {
+		final byte[] content = content(100_000);
+		try (
+			final MockedConstruction<SFTPv3Client> mockedConstruction = Mockito.mockConstruction(
+				SFTPv3Client.class,
+				(mock, context) -> {
+					stubFile(mock, "/var/log/app.log", content, content.length);
+					stubFile(mock, "/var/log/shrunk.log", content(150), 200);
+					Mockito.when(mock.openFileRO("/missing")).thenThrow(noSuchFile());
+					Mockito.when(mock.openFileRO("/denied")).thenThrow(sftpException(3));
+					final SFTPv3FileHandle broken = stubFile(mock, "/broken", content, content.length);
+					Mockito
+						.doThrow(new IOException("Connection lost"))
+						.when(mock)
+						.read(Mockito.eq(broken), Mockito.anyLong(), Mockito.any(), Mockito.anyInt(), Mockito.anyInt());
+				}
+			);
+			final SshClient sshClient = authenticatedClient()
+		) {
+			// The whole file, in 32 KiB requests (32768 * 3 + 1696)
+			SshClient.ReadResult result = sshClient.readBytes("/var/log/app.log", 0, 100_000);
+			Assertions.assertArrayEquals(content, result.bytes);
+			Assertions.assertEquals(100_000, result.size);
+			final SFTPv3Client sftpClient = mockedConstruction.constructed().get(0);
+			Mockito
+				.verify(sftpClient, Mockito.times(3))
+				.read(Mockito.any(), Mockito.anyLong(), Mockito.any(), Mockito.anyInt(), Mockito.eq(32768));
+			Mockito
+				.verify(sftpClient, Mockito.times(1))
+				.read(Mockito.any(), Mockito.eq(98304L), Mockito.any(), Mockito.eq(98304), Mockito.eq(1696));
+
+			// From an offset, fewer bytes at the end of the file
+			result = sshClient.readBytes("/var/log/app.log", 99_990, 50);
+			Assertions.assertArrayEquals(Arrays.copyOfRange(content, 99_990, 100_000), result.bytes);
+			Assertions.assertEquals(100_000, result.size);
+
+			// A range in the middle
+			result = sshClient.readBytes("/var/log/app.log", 10, 5);
+			Assertions.assertArrayEquals(Arrays.copyOfRange(content, 10, 15), result.bytes);
+
+			// Nothing at or beyond the size, nor for a zero length
+			Assertions.assertEquals(0, sshClient.readBytes("/var/log/app.log", 100_000, 10).bytes.length);
+			Assertions.assertEquals(0, sshClient.readBytes("/var/log/app.log", 200_000, 10).bytes.length);
+			Assertions.assertEquals(0, sshClient.readBytes("/var/log/app.log", 0, 0).bytes.length);
+
+			// A file that shrank since it was opened: what is left, and the size at open
+			result = sshClient.readBytes("/var/log/shrunk.log", 0, 1000);
+			Assertions.assertArrayEquals(content(150), result.bytes);
+			Assertions.assertEquals(200, result.size);
+
+			// A missing file is a NoSuchFileException, other SFTP errors surface as is
+			final NoSuchFileException notFound = Assertions.assertThrows(
+				NoSuchFileException.class,
+				() -> sshClient.readBytes("/missing", 0, 10)
+			);
+			Assertions.assertEquals("/missing", notFound.getFile());
+			Assertions.assertTrue(notFound.getCause() instanceof SFTPException);
+			final SFTPException denied = Assertions.assertThrows(
+				SFTPException.class,
+				() -> sshClient.readBytes("/denied", 0, 10)
+			);
+			Assertions.assertEquals(3, denied.getServerErrorCode());
+
+			// The handle is closed after every read, failed ones included
+			Assertions.assertThrows(IOException.class, () -> sshClient.readBytes("/broken", 0, 10));
+			Mockito.verify(sftpClient, Mockito.times(8)).closeFile(Mockito.any());
+
+			// One SFTP client for all of them
+			Assertions.assertEquals(1, mockedConstruction.constructed().size());
+		}
+
+		// Not authenticated
+		try (final SshClient sshClient = new SshClient(HOSTNAME)) {
+			Assertions.assertThrows(IllegalStateException.class, () -> sshClient.readBytes("/var/log/app.log", 0, 10));
+		}
+	}
+
+	@Test
+	void testReadFile() throws Exception {
+		final byte[] latin1 = "café\nthé\n".getBytes(StandardCharsets.ISO_8859_1);
+		try (
+			final MockedConstruction<SFTPv3Client> mockedConstruction = Mockito.mockConstruction(
+				SFTPv3Client.class,
+				(mock, context) -> {
+					stubFile(mock, "/latin1.txt", latin1, latin1.length);
+					stubFile(mock, "/huge.log", content(100), 3L << 30);
+					Mockito.when(mock.openFileRO("/missing")).thenThrow(noSuchFile());
+				}
+			);
+			final SshClient sshClient = authenticatedClient(StandardCharsets.ISO_8859_1)
+		) {
+			// Decoded with the charset of the client
+			Assertions.assertEquals("café\nthé\n", sshClient.readFile("/latin1.txt", null, null));
+			Assertions.assertEquals("thé", sshClient.readFile("/latin1.txt", 5L, 3));
+			Assertions.assertEquals("thé\n", sshClient.readFile("/latin1.txt", 5L, null));
+			Assertions.assertEquals("", sshClient.readFile("/latin1.txt", 50L, null));
+
+			// More than 2 GiB to read is an error, not an empty string; a bounded read of a huge file works
+			Assertions.assertThrows(IOException.class, () -> sshClient.readFile("/huge.log", null, null));
+			Assertions.assertEquals(10, sshClient.readFile("/huge.log", 0L, 10).length());
+
+			Assertions.assertThrows(NoSuchFileException.class, () -> sshClient.readFile("/missing", null, null));
+
+			final SFTPv3Client sftpClient = mockedConstruction.constructed().get(0);
+			Mockito.verify(sftpClient, Mockito.times(6)).closeFile(Mockito.any());
+			Assertions.assertEquals(1, mockedConstruction.constructed().size());
+		}
+
+		// No charset
+		try (final SshClient sshClient = authenticatedClient(null)) {
+			Assertions.assertThrows(IllegalStateException.class, () -> sshClient.readFile("/latin1.txt", null, null));
+		}
+	}
+
+	@Test
+	void testSftpClientSharedUntilClose() throws Exception {
+		try (
+			final MockedConstruction<SFTPv3Client> mockedConstruction = Mockito.mockConstruction(
+				SFTPv3Client.class,
+				(mock, context) -> {
+					final SFTPv3FileAttributes attributes = attributes(REGULAR_FILE, 10, 100);
+					attributes.uid = 0;
+					attributes.gid = 0;
+					Mockito.when(mock.stat("/file")).thenReturn(attributes);
+					Mockito.when(mock.canonicalPath("/file")).thenReturn("/file");
+					stubFile(mock, "/file", content(10), 10);
+				}
+			)
+		) {
+			final SshClient sshClient = authenticatedClient();
+
+			// Opened on first use only
+			Assertions.assertEquals(0, mockedConstruction.constructed().size());
+
+			Assertions.assertEquals(10, sshClient.fileSize("/file"));
+			Assertions.assertEquals("100\t101\t-\t644\t10\t-\tFILE\t0\t0\t/file", sshClient.readFileAttributes("/file"));
+			Assertions.assertEquals(10, sshClient.readBytes("/file", 0, 100).bytes.length);
+			Assertions.assertEquals(10, sshClient.readFile("/file", null, null).length());
+			sshClient.listFiles("/", null, 1);
+			sshClient.listSubdirectories("/", null);
+			sshClient.removeFile("/file");
+
+			Assertions.assertEquals(1, mockedConstruction.constructed().size());
+			final SFTPv3Client sftpClient = mockedConstruction.constructed().get(0);
+			Mockito.verify(sftpClient).rm("/file");
+			Mockito.verify(sftpClient, Mockito.never()).close();
+
+			// The deprecated disconnect() closes it too, once
+			sshClient.disconnect();
+			sshClient.close();
+			Mockito.verify(sftpClient, Mockito.times(1)).close();
+		}
+	}
+
+	@Test
+	void testFileEntry() {
+		final SshClient.FileEntry legacy = new SshClient.FileEntry("/a", 1, 2);
+		Assertions.assertEquals(0, legacy.atime);
+		Assertions.assertEquals(-1, legacy.permissions);
+
+		final SshClient.FileEntry entry = new SshClient.FileEntry("/a", 1, 2, 3, REGULAR_FILE);
+		Assertions.assertEquals("/a", entry.path);
+		Assertions.assertEquals(1, entry.size);
+		Assertions.assertEquals(2, entry.mtime);
+		Assertions.assertEquals(3, entry.atime);
+		Assertions.assertEquals(REGULAR_FILE, entry.permissions);
 	}
 
 	private static List<String> paths(final List<SshClient.FileEntry> entries) {
@@ -718,16 +947,19 @@ class SSHClientTest {
 			Assertions.assertEquals(Arrays.asList("/logs/app.log", "/logs/ my app;1.LOG ", "/logs/link.log"), paths(entries));
 			Assertions.assertEquals(100, entries.get(0).size);
 			Assertions.assertEquals(1000, entries.get(0).mtime);
+			Assertions.assertEquals(1001, entries.get(0).atime);
+			Assertions.assertEquals(REGULAR_FILE, entries.get(0).permissions);
 			Assertions.assertEquals(200, entries.get(1).size);
-			// A symbolic link carries the size and modification time of its target
+			// A symbolic link carries the attributes of its target
 			Assertions.assertEquals(300, entries.get(2).size);
 			Assertions.assertEquals(3000, entries.get(2).mtime);
+			Assertions.assertEquals(3001, entries.get(2).atime);
+			Assertions.assertEquals(REGULAR_FILE, entries.get(2).permissions);
 
 			final SFTPv3Client sftpClient = mockedConstruction.constructed().get(0);
 			// A link whose name does not match is never followed, a subfolder is not listed
 			Mockito.verify(sftpClient, Mockito.never()).stat("/logs/unrelated.lnk");
 			Mockito.verify(sftpClient, Mockito.never()).ls("/logs/sub");
-			Mockito.verify(sftpClient).close();
 		}
 
 		// Subfolders, no mask
@@ -746,24 +978,36 @@ class SSHClientTest {
 								entry("sublink", SYMBOLIC_LINK)
 							)
 						);
-					Mockito.when(mock.ls("/sub")).thenReturn(Arrays.asList(entry("nested.log", REGULAR_FILE, 2, 20)));
+					Mockito
+						.when(mock.ls("/sub"))
+						.thenReturn(Arrays.asList(entry("nested.log", REGULAR_FILE, 2, 20), entry("deeper", DIRECTORY)));
+					Mockito.when(mock.ls("/sub/deeper")).thenReturn(Arrays.asList(entry("deep.log", REGULAR_FILE, 3, 30)));
 					Mockito.when(mock.stat("/sublink")).thenReturn(attributes(DIRECTORY, 0, 0));
 				}
 			)
 		) {
+			final SshClient sshClient = authenticatedClient();
 			Assertions.assertEquals(
-				Arrays.asList("/top.txt", "/sub/nested.log"),
-				paths(authenticatedClient().listFiles("/", null, true))
+				Arrays.asList("/top.txt", "/sub/nested.log", "/sub/deeper/deep.log"),
+				paths(sshClient.listFiles("/", null, true))
 			);
 			final SFTPv3Client sftpClient = mockedConstruction.constructed().get(0);
 			// Neither "." nor ".." nor a symbolic link to a directory is descended into
 			Mockito.verify(sftpClient, Mockito.never()).ls("/.");
 			Mockito.verify(sftpClient, Mockito.never()).ls("/..");
 			Mockito.verify(sftpClient, Mockito.never()).ls("/sublink");
-			Mockito.verify(sftpClient).close();
+
+			// maxDepth: 1 lists only the directory itself, 2 adds one level, below 1 behaves as 1
+			Assertions.assertEquals(Arrays.asList("/top.txt"), paths(sshClient.listFiles("/", null, 1)));
+			Assertions.assertEquals(Arrays.asList("/top.txt"), paths(sshClient.listFiles("/", null, 0)));
+			Assertions.assertEquals(Arrays.asList("/top.txt", "/sub/nested.log"), paths(sshClient.listFiles("/", null, 2)));
+			Mockito.verify(sftpClient, Mockito.times(1)).ls("/sub/deeper");
+
+			// The same SFTP client served every listing
+			Assertions.assertEquals(1, mockedConstruction.constructed().size());
 		}
 
-		// The SFTP client is closed when the listing fails
+		// A failed listing keeps the SFTP client for the next call; close() closes it
 		try (
 			final MockedConstruction<SFTPv3Client> mockedConstruction = Mockito.mockConstruction(
 				SFTPv3Client.class,
@@ -772,7 +1016,12 @@ class SSHClientTest {
 		) {
 			final SshClient sshClient = authenticatedClient();
 			Assertions.assertThrows(SFTPException.class, () -> sshClient.listFiles("/missing", null, false));
-			Mockito.verify(mockedConstruction.constructed().get(0)).close();
+			Assertions.assertEquals(Collections.emptyList(), sshClient.listFiles("/empty", null, false));
+			Assertions.assertEquals(1, mockedConstruction.constructed().size());
+			final SFTPv3Client sftpClient = mockedConstruction.constructed().get(0);
+			Mockito.verify(sftpClient, Mockito.never()).close();
+			sshClient.close();
+			Mockito.verify(sftpClient).close();
 		}
 
 		// Not authenticated
@@ -814,16 +1063,18 @@ class SSHClientTest {
 			// Case-insensitive mask; a link to a directory is listed, a dangling link or a link to a file is not
 			Assertions.assertEquals(Arrays.asList("/opt/node1", "/opt/Node2"), sshClient.listSubdirectories("/opt", "^node"));
 			Mockito.verify(mockedConstruction.constructed().get(0), Mockito.never()).stat("/opt/otherlink");
-			Mockito.verify(mockedConstruction.constructed().get(0)).close();
 
 			// No mask, root directory
 			Assertions.assertEquals(
 				Arrays.asList("/node1", "/Node2", "/other", "/otherlink"),
 				sshClient.listSubdirectories("/", "")
 			);
+
+			// Both listings went through the same SFTP client
+			Assertions.assertEquals(1, mockedConstruction.constructed().size());
 		}
 
-		// The SFTP client is closed when the listing fails
+		// A failure surfaces as is
 		try (
 			final MockedConstruction<SFTPv3Client> mockedConstruction = Mockito.mockConstruction(
 				SFTPv3Client.class,
@@ -832,7 +1083,6 @@ class SSHClientTest {
 		) {
 			final SshClient sshClient = authenticatedClient();
 			Assertions.assertThrows(SFTPException.class, () -> sshClient.listSubdirectories("/missing", null));
-			Mockito.verify(mockedConstruction.constructed().get(0)).close();
 		}
 
 		// Not authenticated

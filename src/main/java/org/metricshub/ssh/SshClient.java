@@ -35,6 +35,7 @@ import com.trilead.ssh2.SFTPv3DirectoryEntry;
 import com.trilead.ssh2.SFTPv3FileAttributes;
 import com.trilead.ssh2.SFTPv3FileHandle;
 import com.trilead.ssh2.Session;
+import com.trilead.ssh2.sftp.ErrorCodes;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -43,6 +44,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
+import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -67,6 +69,16 @@ public class SshClient implements AutoCloseable {
 
 	private static final int READ_BUFFER_SIZE = 8192;
 
+	/**
+	 * Size of the SFTP read requests: 32 KiB, the largest read sshlib accepts
+	 */
+	private static final int SFTP_READ_SIZE = 32768;
+
+	/**
+	 * Depth of {@link #listFiles(String, String, boolean)} with subfolders
+	 */
+	private static final int LEGACY_MAX_DEPTH = 15;
+
 	private String hostname;
 	private Connection sshConnection = null;
 
@@ -76,6 +88,11 @@ public class SshClient implements AutoCloseable {
 	 * Session object that needs to be closed when we disconnect
 	 */
 	private Session sshSession = null;
+
+	/**
+	 * SFTP client (one channel) shared by the file operations, opened on first use and closed by {@link #close()}
+	 */
+	private volatile SFTPv3Client sftpClient = null;
 
 	/**
 	 * Creates an SSHClient to connect to the specified hostname
@@ -148,12 +165,7 @@ public class SshClient implements AutoCloseable {
 	 */
 	@Deprecated
 	public void disconnect() {
-		if (sshSession != null) {
-			sshSession.close();
-		}
-		if (sshConnection != null) {
-			sshConnection.close();
-		}
+		close();
 	}
 
 	/**
@@ -164,6 +176,12 @@ public class SshClient implements AutoCloseable {
 	 */
 	@Override
 	public void close() {
+		// Not synchronized: closing the channel is how another thread aborts a pending file operation
+		final SFTPv3Client sftp = sftpClient;
+		sftpClient = null;
+		if (sftp != null) {
+			sftp.close();
+		}
 		if (sshSession != null) {
 			sshSession.close();
 		}
@@ -299,12 +317,8 @@ public class SshClient implements AutoCloseable {
 	 *            Path to the file on the remote system
 	 * @throws IOException
 	 */
-	public String readFileAttributes(String filePath) throws IOException {
-		// Sanity check
-		checkIfAuthenticated();
-
-		// Create the SFTP client
-		SFTPv3Client sftpClient = new SFTPv3Client(sshConnection);
+	public synchronized String readFileAttributes(String filePath) throws IOException {
+		final SFTPv3Client sftpClient = sftp();
 
 		// Read the file attributes
 		SFTPv3FileAttributes fileAttributes = sftpClient.stat(filePath);
@@ -340,11 +354,24 @@ public class SshClient implements AutoCloseable {
 			.append("\t")
 			.append(sftpClient.canonicalPath(filePath));
 
-		// Deallocate
-		sftpClient.close();
-
 		// Return
 		return pslFileResult.toString();
+	}
+
+	/**
+	 * Returns the SFTP client of this SSH client, opened on first use and reused until {@link #close()}.
+	 * Callers hold the lock of this instance while they use it.
+	 *
+	 * @return The SFTP client
+	 * @throws IOException When the SFTP channel cannot be opened
+	 * @throws IllegalStateException When not connected and authenticated yet
+	 */
+	private SFTPv3Client sftp() throws IOException {
+		checkIfAuthenticated();
+		if (sftpClient == null) {
+			sftpClient = new SFTPv3Client(getSshConnection());
+		}
+		return sftpClient;
 	}
 
 	/**
@@ -354,25 +381,8 @@ public class SshClient implements AutoCloseable {
 	 * @return the file size
 	 * @throws IOException if the file does not exist
 	 */
-	public long fileSize(final String filePath) throws IOException {
-		SFTPv3Client sftpClient = null;
-		try {
-			// Sanity check
-			checkIfAuthenticated();
-
-			// Create the SFTP client
-			sftpClient = new SFTPv3Client(sshConnection);
-
-			// Read the file attributes
-			final SFTPv3FileAttributes attributes = sftpClient.stat(filePath);
-
-			return attributes.size;
-		} finally {
-			// Deallocate
-			if (sftpClient != null) {
-				sftpClient.close();
-			}
-		}
+	public synchronized long fileSize(final String filePath) throws IOException {
+		return sftp().stat(filePath).size;
 	}
 
 	/**
@@ -396,16 +406,68 @@ public class SshClient implements AutoCloseable {
 		public final long mtime;
 
 		/**
-		 * Creates a file entry
+		 * Last access time of the file, in seconds since the epoch
+		 */
+		public final long atime;
+
+		/**
+		 * Full mode of the file (st_mode, type bits included), or -1 when the server did not report it
+		 */
+		public final int permissions;
+
+		/**
+		 * Creates a file entry with no access time (0) and no permissions (-1)
 		 *
 		 * @param path Path of the file
 		 * @param size Size of the file, in bytes
 		 * @param mtime Last modification time of the file, in seconds since the epoch
 		 */
 		public FileEntry(final String path, final long size, final long mtime) {
+			this(path, size, mtime, 0, -1);
+		}
+
+		/**
+		 * Creates a file entry
+		 *
+		 * @param path Path of the file
+		 * @param size Size of the file, in bytes
+		 * @param mtime Last modification time of the file, in seconds since the epoch
+		 * @param atime Last access time of the file, in seconds since the epoch
+		 * @param permissions Full mode of the file (st_mode), or -1 when unknown
+		 */
+		public FileEntry(final String path, final long size, final long mtime, final long atime, final int permissions) {
 			this.path = path;
 			this.size = size;
 			this.mtime = mtime;
+			this.atime = atime;
+			this.permissions = permissions;
+		}
+	}
+
+	/**
+	 * Bytes read from a remote file
+	 */
+	public static class ReadResult {
+
+		/**
+		 * The bytes read
+		 */
+		public final byte[] bytes;
+
+		/**
+		 * Size of the file when it was opened, in bytes
+		 */
+		public final long size;
+
+		/**
+		 * Creates a read result
+		 *
+		 * @param bytes The bytes read
+		 * @param size Size of the file when it was opened, in bytes
+		 */
+		public ReadResult(final byte[] bytes, final long size) {
+			this.bytes = bytes;
+			this.size = size;
 		}
 	}
 
@@ -457,18 +519,13 @@ public class SshClient implements AutoCloseable {
 		}
 	}
 
-	private void listSubDirectory(
+	private static void listSubDirectory(
 		SFTPv3Client sftpClient,
 		String remoteDirectoryPath,
 		Pattern fileMaskPattern,
-		boolean includeSubfolders,
-		int depth,
+		int maxDepth,
 		List<FileEntry> entries
 	) throws IOException {
-		if (depth > 15) {
-			return;
-		}
-
 		final String directoryPath = stripTrailingSlash(remoteDirectoryPath);
 		for (SFTPv3DirectoryEntry entry : sftpClient.ls(remoteDirectoryPath)) {
 			final String filename = entry.filename;
@@ -478,10 +535,10 @@ public class SshClient implements AutoCloseable {
 
 			final String filePath = directoryPath + "/" + filename;
 
-			// A directory, but not a symbolic link to one, which could loop
+			// READDIR reports lstat attributes: a directory here is never a symbolic link to one, which could loop
 			if (entry.attributes.isDirectory()) {
-				if (includeSubfolders) {
-					listSubDirectory(sftpClient, filePath, fileMaskPattern, includeSubfolders, depth + 1, entries);
+				if (maxDepth > 1) {
+					listSubDirectory(sftpClient, filePath, fileMaskPattern, maxDepth - 1, entries);
 				}
 				continue;
 			}
@@ -492,36 +549,53 @@ public class SshClient implements AutoCloseable {
 
 			final SFTPv3FileAttributes attributes = followSymlink(sftpClient, filePath, entry);
 			if (attributes != null && attributes.isRegularFile()) {
-				entries.add(new FileEntry(filePath, attributes.size, attributes.mtime));
+				entries.add(
+					new FileEntry(filePath, attributes.size, attributes.mtime, attributes.atime, attributes.permissions)
+				);
 			}
 		}
 	}
 
 	/**
-	 * List the regular files of the specified directory through SFTP. Symbolic links to regular files are
-	 * followed: the entry carries the size and modification time of the target. Dangling links are skipped.
+	 * List the regular files of the specified directory through SFTP, with up to 15 levels of subdirectories.
 	 *
 	 * @param remoteDirectoryPath The path to the directory to list on the remote host
 	 * @param regExpFileMask A regular expression that the names of the listed files must contain
 	 * (case-insensitive, {@link java.util.regex.Matcher#find()}); null or empty to list every file
-	 * @param includeSubfolders Whether to list subdirectories as well (symbolic links to directories are not
-	 * followed, and no more than 15 levels are listed)
+	 * @param includeSubfolders Whether to list subdirectories as well (no more than 15 levels)
+	 * @return The files of the specified directory
+	 *
+	 * @throws IOException When something bad happens while communicating with the remote host
+	 * @throws IllegalStateException If called while not yet connected
+	 * @see #listFiles(String, String, int)
+	 */
+	public List<FileEntry> listFiles(String remoteDirectoryPath, String regExpFileMask, boolean includeSubfolders)
+		throws IOException {
+		return listFiles(remoteDirectoryPath, regExpFileMask, includeSubfolders ? LEGACY_MAX_DEPTH : 1);
+	}
+
+	/**
+	 * List the regular files of the specified directory through SFTP. Symbolic links to regular files are
+	 * followed: the entry carries the attributes of the target. Dangling links are skipped. Subdirectories are
+	 * found with lstat semantics, so symbolic links to directories are never descended into.
+	 *
+	 * @param remoteDirectoryPath The path to the directory to list on the remote host
+	 * @param regExpFileMask A regular expression that the names of the listed files must contain
+	 * (case-insensitive, {@link java.util.regex.Matcher#find()}); null or empty to list every file
+	 * @param maxDepth Levels to list: 1 lists only the entries of the specified directory, 2 adds those of its
+	 * subdirectories, and so on (values below 1 behave as 1)
 	 * @return The files of the specified directory
 	 *
 	 * @throws IOException When something bad happens while communicating with the remote host
 	 * @throws IllegalStateException If called while not yet connected
 	 */
-	public List<FileEntry> listFiles(String remoteDirectoryPath, String regExpFileMask, boolean includeSubfolders)
-		throws IOException {
-		checkIfAuthenticated();
-
+	public synchronized List<FileEntry> listFiles(
+		final String remoteDirectoryPath,
+		final String regExpFileMask,
+		final int maxDepth
+	) throws IOException {
 		final List<FileEntry> entries = new ArrayList<>();
-		final SFTPv3Client sftpClient = new SFTPv3Client(sshConnection);
-		try {
-			listSubDirectory(sftpClient, remoteDirectoryPath, compileMask(regExpFileMask), includeSubfolders, 1, entries);
-		} finally {
-			sftpClient.close();
-		}
+		listSubDirectory(sftp(), remoteDirectoryPath, compileMask(regExpFileMask), maxDepth, entries);
 		return entries;
 	}
 
@@ -537,28 +611,23 @@ public class SshClient implements AutoCloseable {
 	 * @throws IOException When something bad happens while communicating with the remote host
 	 * @throws IllegalStateException If called while not yet connected
 	 */
-	public List<String> listSubdirectories(final String remoteDirectoryPath, final String regExpMask) throws IOException {
-		checkIfAuthenticated();
-
+	public synchronized List<String> listSubdirectories(final String remoteDirectoryPath, final String regExpMask)
+		throws IOException {
+		final SFTPv3Client sftpClient = sftp();
 		final Pattern maskPattern = compileMask(regExpMask);
 		final String directoryPath = stripTrailingSlash(remoteDirectoryPath);
 		final List<String> subdirectories = new ArrayList<>();
-		final SFTPv3Client sftpClient = new SFTPv3Client(sshConnection);
-		try {
-			for (SFTPv3DirectoryEntry entry : sftpClient.ls(remoteDirectoryPath)) {
-				final String name = entry.filename;
-				if (name.equals(".") || name.equals("..") || !maskPattern.matcher(name).find()) {
-					continue;
-				}
-
-				final String path = directoryPath + "/" + name;
-				final SFTPv3FileAttributes attributes = followSymlink(sftpClient, path, entry);
-				if (attributes != null && attributes.isDirectory()) {
-					subdirectories.add(path);
-				}
+		for (SFTPv3DirectoryEntry entry : sftpClient.ls(remoteDirectoryPath)) {
+			final String name = entry.filename;
+			if (name.equals(".") || name.equals("..") || !maskPattern.matcher(name).find()) {
+				continue;
 			}
-		} finally {
-			sftpClient.close();
+
+			final String path = directoryPath + "/" + name;
+			final SFTPv3FileAttributes attributes = followSymlink(sftpClient, path, entry);
+			if (attributes != null && attributes.isDirectory()) {
+				subdirectories.add(path);
+			}
 		}
 		return subdirectories;
 	}
@@ -571,88 +640,100 @@ public class SshClient implements AutoCloseable {
 	 * @param readOffset
 	 *            Offset to read from
 	 * @param readSize
-	 *            Amount of bytes to be read
-	 * @return The content of the file read
+	 *            Amount of bytes to be read (null to read up to the end of the file)
+	 * @return The content of the file read, decoded with the charset of this client
 	 *
+	 * @throws java.nio.file.NoSuchFileException
+	 *             when the file does not exist
 	 * @throws IOException
 	 *             when something gets wrong while reading the file (we get
-	 *             disconnected, for example, or we couldn't read the file)
+	 *             disconnected, for example, or we couldn't read the file), or when
+	 *             more than 2 GiB would be read
 	 * @throws IllegalStateException
 	 *             when the session hasn't been properly authenticated first
 	 */
-	public String readFile(String remoteFilePath, Long readOffset, Integer readSize) throws IOException {
-		checkIfAuthenticated();
+	public synchronized String readFile(String remoteFilePath, Long readOffset, Integer readSize) throws IOException {
+		Utils.checkNonNullField(charset, "charset");
+		final ReadResult result = read(
+			remoteFilePath,
+			readOffset != null ? readOffset : 0,
+			readSize != null ? readSize : Long.MAX_VALUE
+		);
+		return new String(result.bytes, charset);
+	}
 
-		// Create an SFTP Client
-		SFTPv3Client sftpClient = new SFTPv3Client(sshConnection);
+	/**
+	 * Reads bytes of the specified file through SFTP.
+	 *
+	 * @param remoteFilePath Path to the file to be read on the remote host
+	 * @param offset Offset to read from
+	 * @param length Maximum number of bytes to read
+	 * @return The bytes read (fewer than length at the end of the file, none when offset is beyond the size)
+	 * and the size of the file when it was opened
+	 * @throws java.nio.file.NoSuchFileException When the file does not exist
+	 * @throws IOException When something bad happens while reading the file
+	 * @throws IllegalStateException When not connected and authenticated yet
+	 */
+	public synchronized ReadResult readBytes(final String remoteFilePath, final long offset, final int length)
+		throws IOException {
+		return read(remoteFilePath, offset, length);
+	}
 
-		// Where do we read from (offset)?
-		long offset = 0; // from the beginning by default
-		if (readOffset != null) {
-			offset = readOffset; // use the set offset
+	/**
+	 * Reads up to length bytes of the specified file from offset, without going past the size of the file when it
+	 * was opened. Callers hold the lock of this instance.
+	 *
+	 * @param remoteFilePath Path to the file to be read on the remote host
+	 * @param offset Offset to read from
+	 * @param length Maximum number of bytes to read
+	 * @return The bytes read and the size of the file when it was opened
+	 * @throws IOException When the file cannot be read, or when more than 2 GiB would be read
+	 */
+	private ReadResult read(final String remoteFilePath, final long offset, final long length) throws IOException {
+		final SFTPv3Client sftpClient = sftp();
+		final SFTPv3FileHandle handle;
+		try {
+			handle = sftpClient.openFileRO(remoteFilePath);
+		} catch (SFTPException e) {
+			if (e.getServerErrorCode() == ErrorCodes.SSH_FX_NO_SUCH_FILE) {
+				final NoSuchFileException notFound = new NoSuchFileException(remoteFilePath, null, e.getMessage());
+				notFound.initCause(e);
+				throw notFound;
+			}
+			throw e;
 		}
 
-		// Open the remote file
-		SFTPv3FileHandle handle = sftpClient.openFileRO(remoteFilePath);
+		try {
+			final Long size = sftpClient.fstat(handle).size;
+			if (size == null) {
+				throw new IOException("Couldn't get the size of " + remoteFilePath);
+			}
 
-		// How much data to read?
-		int remainingBytes;
-		if (readSize == null) {
-			// If size was not specified, we read the file entirely
-			SFTPv3FileAttributes attributes = sftpClient.fstat(handle);
-			if (attributes == null) {
-				throw new IOException("Couldn't find file " + remoteFilePath + " and get its attributes");
+			final long toRead = Math.max(0, Math.min(length, size - offset));
+			if (toRead > Integer.MAX_VALUE) {
+				throw new IOException("Cannot read " + toRead + " bytes of " + remoteFilePath + " at once");
 			}
-			remainingBytes = (int) (attributes.size - offset);
-			if (remainingBytes < 0) {
-				remainingBytes = 0;
+
+			final byte[] bytes = new byte[(int) toRead];
+			int total = 0;
+			while (total < bytes.length) {
+				final int bytesRead = sftpClient.read(
+					handle,
+					offset + total,
+					bytes,
+					total,
+					Math.min(bytes.length - total, SFTP_READ_SIZE)
+				);
+				if (bytesRead <= 0) {
+					// The file shrank since it was opened
+					break;
+				}
+				total += bytesRead;
 			}
-		} else {
-			remainingBytes = readSize;
+			return new ReadResult(total == bytes.length ? bytes : Arrays.copyOf(bytes, total), size);
+		} finally {
+			sftpClient.closeFile(handle);
 		}
-
-		// Read the remote file
-		OutputStream out = new ByteArrayOutputStream();
-		byte[] readBuffer = new byte[READ_BUFFER_SIZE];
-		int bytesRead;
-		int bufferSize;
-
-		// Loop until there is nothing else to read
-		while (remainingBytes > 0) {
-			// Read by chunk of 8192 bytes. However, if there is less to read,
-			// well, read less.
-			if (remainingBytes < READ_BUFFER_SIZE) {
-				bufferSize = remainingBytes;
-			} else {
-				bufferSize = READ_BUFFER_SIZE;
-			}
-
-			// Read and store that in our buffer
-			bytesRead = sftpClient.read(handle, offset, readBuffer, 0, bufferSize);
-
-			// If we already reached the end of the file, exit (probably, we
-			// were asked to read more than what is available)
-			if (bytesRead < 0) {
-				break;
-			}
-
-			// Write our buffer to the result stream
-			out.write(readBuffer, 0, bytesRead);
-
-			// Keep counting!
-			remainingBytes -= bytesRead;
-			offset += bytesRead;
-		}
-
-		// File read complete
-		// Close the remote file
-		sftpClient.closeFile(handle);
-
-		// Close the SFTP client
-		sftpClient.close();
-
-		// Metricshub Collection format
-		return out.toString();
 	}
 
 	/**
@@ -662,15 +743,12 @@ public class SshClient implements AutoCloseable {
 	 * @throws IOException when something bad happens while deleting the file
 	 * @throws IllegalStateException when not connected and authenticated yet
 	 */
-	public void removeFile(String[] remoteFilePathArray) throws IOException {
+	public synchronized void removeFile(String[] remoteFilePathArray) throws IOException {
 		checkIfAuthenticated();
 
-		// Create an SFTP Client
-		SFTPv3Client sftpClient = null;
 		try {
-			sftpClient = new SFTPv3Client(sshConnection);
-
 			// Remove the files
+			final SFTPv3Client sftpClient = sftp();
 			for (String remoteFilePath : remoteFilePathArray) {
 				sftpClient.rm(remoteFilePath);
 			}
@@ -691,11 +769,6 @@ public class SshClient implements AutoCloseable {
 				if (rmSession != null) {
 					rmSession.close();
 				}
-			}
-		} finally {
-			// Close the SFTP client
-			if (sftpClient != null) {
-				sftpClient.close();
 			}
 		}
 	}
