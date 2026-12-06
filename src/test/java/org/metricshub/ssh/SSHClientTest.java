@@ -751,6 +751,8 @@ class SSHClientTest {
 						.read(Mockito.eq(broken), Mockito.anyLong(), Mockito.any(), Mockito.anyInt(), Mockito.anyInt());
 					final SFTPv3FileHandle directory = stubFile(mock, "/var/log", content, content.length);
 					Mockito.when(mock.fstat(directory)).thenReturn(attributes(DIRECTORY, content.length, 0));
+					final SFTPv3FileHandle procfs = stubFile(mock, "/proc/meminfo", content, 0);
+					Mockito.when(mock.fstat(procfs)).thenReturn(attributes(REGULAR_FILE, 0, 0));
 				}
 			);
 			final SshClient sshClient = authenticatedClient()
@@ -812,7 +814,14 @@ class SSHClientTest {
 				() -> sshClient.readBytes("/var/log", 0, 10)
 			);
 			Assertions.assertEquals("/var/log is a directory", directory.getMessage());
-			Mockito.verify(sftpClient, Mockito.times(9)).closeFile(Mockito.any());
+
+			// procfs reports a size of 0 for files that have data: read until the end or the length
+			result = sshClient.readBytes("/proc/meminfo", 0, 200_000);
+			Assertions.assertArrayEquals(content, result.bytes);
+			Assertions.assertEquals(0, result.size);
+			result = sshClient.readBytes("/proc/meminfo", 40_000, 5);
+			Assertions.assertArrayEquals(Arrays.copyOfRange(content, 40_000, 40_005), result.bytes);
+			Mockito.verify(sftpClient, Mockito.times(11)).closeFile(Mockito.any());
 
 			// One SFTP client for all of them
 			Assertions.assertEquals(1, mockedConstruction.constructed().size());

@@ -373,10 +373,13 @@ public class SshClient implements AutoCloseable {
 	 */
 	private SFTPv3Client sftp() throws IOException {
 		checkIfAuthenticated();
-		if (sftpClient == null) {
-			sftpClient = new SFTPv3Client(getSshConnection());
+		// A local copy: close() may clear the field from another thread, without the lock
+		SFTPv3Client sftp = sftpClient;
+		if (sftp == null) {
+			sftp = new SFTPv3Client(getSshConnection());
+			sftpClient = sftp;
 		}
-		return sftpClient;
+		return sftp;
 	}
 
 	/**
@@ -738,6 +741,11 @@ public class SshClient implements AutoCloseable {
 				throw new IOException("Couldn't get the size of " + remoteFilePath);
 			}
 
+			if (size == 0 && attributes.isRegularFile()) {
+				// procfs reports 0 for files that have data: read what is there, up to the requested length
+				return new ReadResult(readToEnd(sftpClient, handle, remoteFilePath, offset, length), 0);
+			}
+
 			final long toRead = Math.max(0, Math.min(length, size - offset));
 			if (toRead > MAX_ARRAY_SIZE) {
 				throw new IOException("Cannot read " + toRead + " bytes of " + remoteFilePath + " at once");
@@ -763,6 +771,47 @@ public class SshClient implements AutoCloseable {
 		} finally {
 			sftpClient.closeFile(handle);
 		}
+	}
+
+	/**
+	 * Reads an open file from offset until its end or length bytes, whichever comes first.
+	 *
+	 * @param sftpClient The SFTP client
+	 * @param handle Handle of the open file
+	 * @param remoteFilePath Path to the file, for the error message
+	 * @param offset Offset to read from
+	 * @param length Maximum number of bytes to read
+	 * @return The bytes read
+	 * @throws IOException When the file cannot be read, or when more than 2 GiB would be read
+	 */
+	private static byte[] readToEnd(
+		final SFTPv3Client sftpClient,
+		final SFTPv3FileHandle handle,
+		final String remoteFilePath,
+		final long offset,
+		final long length
+	) throws IOException {
+		final ByteArrayOutputStream output = new ByteArrayOutputStream();
+		final byte[] buffer = new byte[SFTP_READ_SIZE];
+		long total = 0;
+		while (total < length) {
+			final int bytesRead = sftpClient.read(
+				handle,
+				offset + total,
+				buffer,
+				0,
+				(int) Math.min(length - total, SFTP_READ_SIZE)
+			);
+			if (bytesRead <= 0) {
+				break;
+			}
+			total += bytesRead;
+			if (total > MAX_ARRAY_SIZE) {
+				throw new IOException("Cannot read more than " + MAX_ARRAY_SIZE + " bytes of " + remoteFilePath + " at once");
+			}
+			output.write(buffer, 0, bytesRead);
+		}
+		return output.toByteArray();
 	}
 
 	/**
