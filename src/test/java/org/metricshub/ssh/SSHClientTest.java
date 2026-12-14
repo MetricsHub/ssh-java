@@ -2,6 +2,7 @@ package org.metricshub.ssh;
 
 import com.trilead.ssh2.ChannelCondition;
 import com.trilead.ssh2.Connection;
+import com.trilead.ssh2.InteractiveCallback;
 import com.trilead.ssh2.SFTPException;
 import com.trilead.ssh2.SFTPv3Client;
 import com.trilead.ssh2.SFTPv3DirectoryEntry;
@@ -22,6 +23,7 @@ import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 
@@ -29,6 +31,8 @@ class SSHClientTest {
 
 	private static final String HOSTNAME = "host";
 	private static final String TEXT = "Hello World";
+	private static final String USERNAME = "user";
+	private static final String PASSWORD = "pass";
 
 	@Test
 	void testTransferBytesCopy() throws Exception {
@@ -1130,6 +1134,63 @@ class SSHClientTest {
 		// Not authenticated
 		try (final SshClient sshClient = new SshClient(HOSTNAME)) {
 			Assertions.assertThrows(IllegalStateException.class, () -> sshClient.listSubdirectories("/opt", null));
+		}
+	}
+
+	@Test
+	void testAuthenticatePasswordRefusedIsSentOnce() throws Exception {
+		try (
+			final MockedConstruction<Connection> mockedConnection = Mockito.mockConstruction(
+				Connection.class,
+				(mock, context) -> {
+					Mockito.when(mock.isAuthMethodAvailable(Mockito.eq(USERNAME), Mockito.anyString())).thenReturn(true);
+					Mockito.when(mock.authenticateWithPassword(USERNAME, PASSWORD)).thenReturn(false);
+				}
+			);
+			final SshClient sshClient = new SshClient(HOSTNAME)
+		) {
+			sshClient.connect(1000);
+
+			Assertions.assertFalse(sshClient.authenticate(USERNAME, PASSWORD.toCharArray()));
+
+			final Connection connection = mockedConnection.constructed().get(0);
+			Mockito.verify(connection).authenticateWithPassword(USERNAME, PASSWORD);
+			Mockito.verify(connection, Mockito.never()).authenticateWithKeyboardInteractive(Mockito.any(), Mockito.any());
+		}
+	}
+
+	@Test
+	void testAuthenticateKeyboardInteractiveAnswersThePasswordOnce() throws Exception {
+		try (
+			final MockedConstruction<Connection> mockedConnection = Mockito.mockConstruction(
+				Connection.class,
+				(mock, context) -> {
+					Mockito.when(mock.isAuthMethodAvailable(USERNAME, "password")).thenReturn(false);
+					Mockito.when(mock.isAuthMethodAvailable(USERNAME, "keyboard-interactive")).thenReturn(true);
+					Mockito.when(mock.authenticateWithKeyboardInteractive(Mockito.eq(USERNAME), Mockito.any())).thenReturn(true);
+				}
+			);
+			final SshClient sshClient = new SshClient(HOSTNAME)
+		) {
+			sshClient.connect(1000);
+
+			Assertions.assertTrue(sshClient.authenticate(USERNAME, PASSWORD.toCharArray()));
+
+			final Connection connection = mockedConnection.constructed().get(0);
+			Mockito.verify(connection, Mockito.never()).authenticateWithPassword(Mockito.any(), Mockito.any());
+			final ArgumentCaptor<InteractiveCallback> callbackCaptor = ArgumentCaptor.forClass(InteractiveCallback.class);
+			Mockito.verify(connection).authenticateWithKeyboardInteractive(Mockito.eq(USERNAME), callbackCaptor.capture());
+			final InteractiveCallback callback = callbackCaptor.getValue();
+
+			Assertions.assertArrayEquals(new String[0], callback.replyToChallenge("", "", 0, new String[0], new boolean[0]));
+			Assertions.assertArrayEquals(
+				new String[] { USERNAME, PASSWORD },
+				callback.replyToChallenge("", "", 2, new String[] { "Login: ", "Password: " }, new boolean[] { true, false })
+			);
+			Assertions.assertThrows(
+				IllegalStateException.class,
+				() -> callback.replyToChallenge("", "", 1, new String[] { "Password: " }, new boolean[] { false })
+			);
 		}
 	}
 }
