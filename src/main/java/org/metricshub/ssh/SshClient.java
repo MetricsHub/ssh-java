@@ -250,28 +250,33 @@ public class SshClient implements AutoCloseable {
 	}
 
 	/**
-	 * Authenticate the SSH Client against the SSH server using a password
+	 * Authenticate the SSH Client against the SSH server using a password.
+	 * <p>
+	 * The password is sent at most once: when the server offers the <code>password</code> method, its answer is the
+	 * result, and a refused password is never sent again through <code>keyboard-interactive</code>.
+	 * <code>keyboard-interactive</code> is used only when the server does not offer <code>password</code>; its
+	 * conversation gets the password once, and a second password prompt aborts it and closes the connection.
 	 *
 	 * @param username
 	 * @param password
 	 * @return a boolean stating whether the authentication worked or not
-	 * @throws IOException
+	 * @throws IOException when the authentication fails for another reason than a refusal, or when a
+	 *                     <code>keyboard-interactive</code> conversation asks for the password a second time (the
+	 *                     connection is then closed)
 	 */
 	public boolean authenticate(String username, char[] password) throws IOException {
-		// Is the "password" method available? If yes, try it first
-		// Using normal login & password
-		if (
-			sshConnection.isAuthMethodAvailable(username, "password") &&
-			sshConnection.authenticateWithPassword(username, password != null ? String.valueOf(password) : null)
-		) {
-			return true;
+		final String passwordString = password != null ? String.valueOf(password) : null;
+
+		if (sshConnection.isAuthMethodAvailable(username, "password")) {
+			return sshConnection.authenticateWithPassword(username, passwordString);
 		}
 
-		// Now, is the "keyboard-interactive" method available?
 		if (sshConnection.isAuthMethodAvailable(username, "keyboard-interactive")) {
 			return sshConnection.authenticateWithKeyboardInteractive(
 				username,
 				new InteractiveCallback() {
+					private boolean passwordSent;
+
 					@Override
 					public String[] replyToChallenge(
 						String name,
@@ -279,18 +284,17 @@ public class SshClient implements AutoCloseable {
 						int numPrompts,
 						String[] prompt,
 						boolean[] echo
-					) throws Exception {
-						// Prepare responses to the challenges
-						String[] challengeResponse = new String[numPrompts];
+					) {
+						final String[] challengeResponse = new String[numPrompts];
 						for (int i = 0; i < numPrompts; i++) {
-							// If we're told the input can be displayed (echoed),
-							// we'll assume this is not a password
-							// that we're being asked for, hence the username.
-							// Otherwise, we'll send the password
+							// An echoed prompt is assumed to ask for the username, a hidden one for the password
 							if (echo[i]) {
 								challengeResponse[i] = username;
+							} else if (passwordSent) {
+								throw new IllegalStateException("The server asked for the password a second time");
 							} else {
-								challengeResponse[i] = password != null ? String.valueOf(password) : null;
+								challengeResponse[i] = passwordString;
+								passwordSent = true;
 							}
 						}
 						return challengeResponse;
